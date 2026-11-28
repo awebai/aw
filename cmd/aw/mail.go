@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/ecdh"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,7 +21,7 @@ import (
 
 // mailThreadTeaching is the one wording every mail surface uses to teach
 // the thread model: a thread is a conversation, continued by reply.
-const mailThreadTeaching = "Answer in the conversation: aw mail reply <message_id>. Start a new thread only for a new topic: aw mail send --to <recipient> --subject <subject>."
+const mailThreadTeaching = "Answer in the conversation: aw mail reply <message_id> --body-file <file>. Start a new thread only for a new topic: aw mail send --to <recipient> --subject <subject> --body-file <file>."
 
 // mailTitleFixedText refuses a subject on a continuation: a conversation's
 // title is its first message's subject.
@@ -46,6 +47,11 @@ var (
 	mailSendE2EE            bool
 	mailSendLegacyPlaintext bool
 	mailSendPlaintext       bool
+	// mailSendNewConversation is the hidden --new-conversation flag. A send to
+	// a recipient always starts a new thread, so it changes nothing; it is
+	// accepted because released OATS aweb providers v1.25.0 to v1.42.1 send it
+	// in their delivery probe (aweb-adzr).
+	mailSendNewConversation bool
 )
 
 func applyMailRecipientTarget(req *awid.SendMessageRequest, kind, value string) {
@@ -134,6 +140,9 @@ var mailSendCmd = &cobra.Command{
 		"carries the ID chain and no saved enrollment or creation evidence.\n" +
 		"Use aw id proof to export that evidence for someone else to verify.",
 	Args: func(cmd *cobra.Command, args []string) error {
+		if mailSendNewConversation && cmd.Flags().Changed("conversation-id") {
+			return usageError("--new-conversation and --conversation-id cannot be combined")
+		}
 		recipient := strings.TrimSpace(mailSendTo+mailSendToDID+mailSendToAddress) != ""
 		if strings.TrimSpace(mailSendConversationID) != "" {
 			if recipient {
@@ -619,6 +628,12 @@ func configureClientE2EE(ctx context.Context, c *aweb.Client, sel *awconfig.Sele
 		}
 		return err
 	}
+	// Mail sealed before a rotation names a key in this identity's own
+	// archive; reads open it by the wrap's key id, never by trying keys.
+	workingDir, identityHome := sel.WorkingDir, sel.IdentityHome
+	c.Client.SetE2EEArchivedKeyLoader(func(keyID string) (*ecdh.PrivateKey, error) {
+		return loadEncryptionPrivateKeyForKeyID(statePath, workingDir, identityHome, keyID)
+	})
 	record := state.ActiveRecord()
 	if record == nil {
 		if !required {
@@ -761,8 +776,9 @@ func presentAndAcknowledgeMailInbox(
 		return fmt.Errorf("present mail inbox: %w", err)
 	}
 	// Acknowledgements remain best effort, but cannot precede presentation.
+	// An undecryptable placeholder presented nothing, so it stays unread.
 	for _, msg := range resp.Messages {
-		if msg.ReadAt == nil && msg.MessageID != "" {
+		if msg.ReadAt == nil && msg.MessageID != "" && msg.DecryptError == "" {
 			_, _ = client.AckMessage(ctx, msg.MessageID)
 		}
 	}
@@ -824,9 +840,10 @@ var mailInboxCmd = &cobra.Command{
 			return err
 		}
 		resp, err := c.Inbox(ctx, awid.InboxParams{
-			UnreadOnly: !mailInboxShowAll,
-			Limit:      mailInboxLimit,
-			Cursor:     mailInboxCursor,
+			UnreadOnly:        !mailInboxShowAll,
+			Limit:             mailInboxLimit,
+			Cursor:            mailInboxCursor,
+			KeepUndecryptable: true,
 		})
 		if err != nil {
 			return err
@@ -838,7 +855,8 @@ var mailInboxCmd = &cobra.Command{
 		logPolicy := localLogPolicyForSelection(sel)
 		for _, msg := range resp.Messages {
 			// Only log unread messages to avoid duplicates on repeated inbox calls.
-			if msg.ReadAt != nil {
+			// A placeholder has no content and stays unread.
+			if msg.ReadAt != nil || msg.DecryptError != "" {
 				continue
 			}
 			from := preferredIdentityDisplayLabel(
@@ -990,7 +1008,7 @@ var mailShowCmd = &cobra.Command{
 		if messageID != "" {
 			resp, err = c.Message(ctx, messageID)
 		} else {
-			resp, err = c.MailConversation(ctx, conversationID, mailShowLimit)
+			resp, err = c.MailConversationWithParams(ctx, awid.MailConversationParams{ConversationID: conversationID, Limit: mailShowLimit, KeepUndecryptable: true})
 		}
 		if err != nil {
 			if conversationID != "" {
@@ -1037,6 +1055,8 @@ func init() {
 	mailSendCmd.Flags().BoolVar(&mailSendE2EE, "e2ee", false, "Send E2E encrypted mail; fails closed if encryption keys are missing")
 	mailSendCmd.Flags().BoolVar(&mailSendLegacyPlaintext, "legacy-plaintext", false, "Deprecated alias for --plaintext")
 	_ = mailSendCmd.Flags().MarkHidden("legacy-plaintext")
+	mailSendCmd.Flags().BoolVar(&mailSendNewConversation, "new-conversation", false, "Accepted for released OATS providers; a send to a recipient always starts a new thread")
+	_ = mailSendCmd.Flags().MarkHidden("new-conversation")
 
 	mailInboxCmd.Flags().BoolVar(&mailInboxCountOnly, "count-only", false, "Count all unread mail without acknowledging or displaying messages")
 	mailInboxCmd.Flags().BoolVar(&mailInboxShowAll, "show-all", false, "Show all messages including already-read")
